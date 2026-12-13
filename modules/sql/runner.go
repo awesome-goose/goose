@@ -13,7 +13,32 @@ type Runner struct {
 }
 
 func (r *Runner) CreateTableSchema() error {
-	return r.db.AutoMigrate(&MigrationRecord{})
+	if !isPostgres(r.db.DB) {
+		return r.db.AutoMigrate(&MigrationRecord{})
+	}
+	// Nodes that boot together on an empty database would both create the table, and
+	// Postgres refuses the loser (a duplicate pg_type row): one at a time.
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockMigrations(tx); err != nil {
+			return err
+		}
+		return tx.AutoMigrate(&MigrationRecord{})
+	})
+}
+
+// migrationsLock is the advisory lock that runs migrations one node at a time.
+const migrationsLock = "goose.migrations"
+
+func isPostgres(db *gorm.DB) bool {
+	return db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres"
+}
+
+// lockMigrations holds migrationsLock until tx ends (Postgres only; elsewhere a no-op).
+func lockMigrations(tx *gorm.DB) error {
+	if !isPostgres(tx) {
+		return nil
+	}
+	return tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, migrationsLock).Error
 }
 
 // Named lets a migration or seeder choose the name it is recorded under.
@@ -62,6 +87,18 @@ func (r *Runner) Run(m Runnable) error {
 
 	query := &Query{db: r.db}
 	return query.Tx(func(query *Query) error {
+		// Another node may be running it right now: wait for it, then look again.
+		if isPostgres(query.db.DB) {
+			if err := lockMigrations(query.db.DB); err != nil {
+				return err
+			}
+			if err := query.db.Model(&MigrationRecord{}).Where("name = ?", name).Count(&count).Error; err != nil {
+				return errors.ErrFailedToCheckMigrationStatus.WithError(err)
+			}
+			if count > 0 && !repeat {
+				return nil
+			}
+		}
 		err := m.Run(&Query{db: &Db{DB: query.db.DB, log: r.db.log}})
 		if err != nil {
 			return err
